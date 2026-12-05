@@ -8,7 +8,7 @@ Predicts **when** a stock may fall to your buy threshold. If nothing in the univ
 universe + buy_below thresholds
         │
         ▼
-  price history (demo or Yahoo)
+  price history (demo, Yahoo or Fyers)
         │
         ▼
   ADK price forecaster ──┬── Gemini REST (ADK-style agent, default)
@@ -51,6 +51,27 @@ cp .env.example .env   # set GOOGLE_API_KEY from Google AI Studio
 cargo run -- --predictor adk --live --buy-below AAPL:180,MSFT:400
 ```
 
+## NSE / BSE data via Fyers
+
+Set `FYR_APP_ID` (full App ID, e.g. `XXXXXXXXXX-100`), `FYR_APP_SECRET` (the raw Secret ID;
+or `FYR_APP_N_SCRT` = SHA-256 hex of `app_id:secret`) and optionally
+`FYERS_REDIRECT_URI` in `.env`, then log in once per trading day:
+
+```bash
+cargo run -- login                        # starts callback server on :3000, prints the login URL
+cargo run -- login --auth-code '<redirect URL or auth_code>'   # no server; paste after logging in
+cargo run -- login-url                    # just print the login URL
+```
+
+The token is cached in `.fyers_token` (git-ignored). Then:
+
+```bash
+cargo run -- --source fyers --predictor heuristic
+cargo run -- --source fyers --tickers SBIN,TCS,NSE:INFY-EQ --buy-below SBIN:700,TCS:3500
+```
+
+Short names map to `NSE:<SYM>-EQ`. Expired tokens produce a "run login again" error.
+
 ## Official Google ADK (Python) sidecar
 
 ```bash
@@ -75,7 +96,8 @@ PREDICTOR=python_adk cargo run -- --predictor python-adk
 | `--buy-below AAPL:180,...` | Buy when predicted price ≤ value (default: 8% below last close) |
 | `--horizon 60` | Trading days to search |
 | `--min-confidence 0.55` | Reject weak forecasts |
-| `--live` | Fetch Yahoo Finance history |
+| `--source demo\|yahoo\|fyers` | Price history source (default `demo`) |
+| `--live` | Same as `--source yahoo` |
 | `--predictor adk\|python-adk\|heuristic` | Forecast backend |
 | `--json` | Machine-readable output |
 

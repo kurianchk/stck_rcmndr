@@ -50,7 +50,13 @@ impl PredictorKind {
 
 #[async_trait::async_trait]
 pub trait Predictor: Send + Sync {
-    async fn predict(&self, history: &PriceHistory, horizon_days: u32) -> Result<PriceForecast>;
+    /// `buy_below` is the user's threshold; `hit_probability` in the result must refer to it.
+    async fn predict(
+        &self,
+        history: &PriceHistory,
+        horizon_days: u32,
+        buy_below: f64,
+    ) -> Result<PriceForecast>;
 }
 
 pub struct AdkPricePredictor {
@@ -74,13 +80,20 @@ impl AdkPricePredictor {
 
 #[async_trait::async_trait]
 impl Predictor for AdkPricePredictor {
-    async fn predict(&self, history: &PriceHistory, horizon_days: u32) -> Result<PriceForecast> {
+    async fn predict(
+        &self,
+        history: &PriceHistory,
+        horizon_days: u32,
+        buy_below: f64,
+    ) -> Result<PriceForecast> {
         match self.kind {
-            PredictorKind::Heuristic => Ok(heuristic_forecast(history, horizon_days)),
+            PredictorKind::Heuristic => Ok(heuristic_forecast(history, horizon_days, buy_below)),
             PredictorKind::PythonAdk => {
-                predict_via_python_adk(&self.python_url, history, horizon_days).await
+                predict_via_python_adk(&self.python_url, history, horizon_days, buy_below).await
             }
-            PredictorKind::AdkGemini => predict_via_gemini_adk_agent(history, horizon_days).await,
+            PredictorKind::AdkGemini => {
+                predict_via_gemini_adk_agent(history, horizon_days, buy_below).await
+            }
         }
     }
 }
@@ -101,7 +114,7 @@ Tool contract (describe_forecast_schema):
 
 Rules:
 - One point per trading day for the full horizon; skip weekends.
-- hit_probability = chance price reaches a meaningful buy dip within the horizon (0..1).
+- hit_probability = chance the price trades at or below the given buy_below threshold at least once within the horizon (0..1).
 - Base the path on provided recent closes (drift + mild mean-reversion + uncertainty bands).
 - Respond with ONLY a single JSON object. No markdown fences. No investment advice prose.
 "#;
@@ -109,22 +122,25 @@ Rules:
 async fn predict_via_gemini_adk_agent(
     history: &PriceHistory,
     horizon_days: u32,
+    buy_below: f64,
 ) -> Result<PriceForecast> {
     let api_key = std::env::var("GOOGLE_API_KEY")
         .context("GOOGLE_API_KEY required for Gemini ADK-style predictor")?;
     let model =
-        std::env::var("GEMINI_MODEL").unwrap_or_else(|_| "gemini-2.5-flash".to_string());
+        std::env::var("GEMINI_MODEL").unwrap_or_else(|_| "gemini-3.5-flash-lite".to_string());
 
     let user = format!(
-        "Call describe_forecast_schema mentally, then forecast the next {horizon_days} trading days.\n{}\n\
+        "Call describe_forecast_schema mentally, then forecast the next {horizon_days} trading days.\n{}\nbuy_below={buy_below:.2}\n\
          Return JSON with ticker, horizon_days={horizon_days}, hit_probability, rationale, points[].",
         history.prompt_summary(60)
     );
 
     info!(ticker = %history.ticker, model = %model, "running Gemini ADK-style forecast agent");
 
+    // Key goes in a header, not the URL: reqwest errors include the URL, which
+    // previously printed the API key to the terminal on any HTTP failure.
     let url = format!(
-        "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
+        "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
     );
     let body = json!({
         "system_instruction": { "parts": [{ "text": AGENT_SYSTEM }] },
@@ -136,22 +152,24 @@ async fn predict_via_gemini_adk_agent(
     });
 
     let client = reqwest::Client::new();
-    let resp: Value = client
+    let http = client
         .post(&url)
+        .header("x-goog-api-key", api_key)
         .json(&body)
         .send()
         .await
-        .context("Gemini HTTP request failed")?
-        .error_for_status()
-        .context("Gemini returned an error status")?
-        .json()
-        .await
-        .context("Gemini response was not JSON")?;
+        .context("Gemini HTTP request failed")?;
+    let status = http.status();
+    if !status.is_success() {
+        let err_body = http.text().await.unwrap_or_default();
+        return Err(anyhow!("Gemini returned HTTP {status}: {err_body}"));
+    }
+    let resp: Value = http.json().await.context("Gemini response was not JSON")?;
 
     let text = extract_gemini_text(&resp)
         .ok_or_else(|| anyhow!("Gemini response missing text: {resp}"))?;
 
-    parse_forecast_json(&text, history, horizon_days, "google-gemini-adk-agent")
+    parse_forecast_json(&text, history, horizon_days, buy_below, "google-gemini-adk-agent")
 }
 
 fn extract_gemini_text(resp: &Value) -> Option<String> {
@@ -175,11 +193,13 @@ async fn predict_via_python_adk(
     url: &str,
     history: &PriceHistory,
     horizon_days: u32,
+    buy_below: f64,
 ) -> Result<PriceForecast> {
     let client = reqwest::Client::new();
     let body = json!({
         "ticker": history.ticker,
         "horizon_days": horizon_days,
+        "buy_below": buy_below,
         "recent_closes": history.bars.iter().rev().take(60).rev().map(|b| {
             json!({"date": b.date.to_string(), "close": b.close})
         }).collect::<Vec<_>>(),
@@ -194,7 +214,7 @@ async fn predict_via_python_adk(
         .context("Python ADK HTTP error")?
         .text()
         .await?;
-    parse_forecast_json(&resp, history, horizon_days, "google-adk-python")
+    parse_forecast_json(&resp, history, horizon_days, buy_below, "google-adk-python")
 }
 
 #[derive(Debug, Deserialize)]
@@ -218,6 +238,7 @@ fn parse_forecast_json(
     text: &str,
     history: &PriceHistory,
     horizon_days: u32,
+    buy_below: f64,
     source: &str,
 ) -> Result<PriceForecast> {
     let json_str = extract_json(text).ok_or_else(|| anyhow!("no JSON object in model output"))?;
@@ -245,7 +266,7 @@ fn parse_forecast_json(
         }
         Ok(_) | Err(_) => {
             warn!("failed to parse ADK JSON; falling back to heuristic");
-            let mut f = heuristic_forecast(history, horizon_days);
+            let mut f = heuristic_forecast(history, horizon_days, buy_below);
             f.source = format!("{source}+heuristic-fallback");
             f.rationale = format!(
                 "ADK parse failed; used heuristic. Raw snippet: {}",

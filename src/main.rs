@@ -3,26 +3,33 @@
 use std::collections::HashMap;
 
 use anyhow::{Context, Result};
-use clap::{Parser, ValueEnum};
+use clap::{Parser, Subcommand, ValueEnum};
 use tracing_subscriber::EnvFilter;
 
 use stock_recommender::adk_predictor::{AdkPricePredictor, Predictor};
+use stock_recommender::fyers::{self, FyersClient, FyersConfig};
 use stock_recommender::market::{demo_universe, fetch_yahoo_history, PriceHistory};
 use stock_recommender::recommend::{
-    RecommendRequest, Recommendation, Recommender, TickerThreshold,
+    tickers_match, RecommendRequest, Recommendation, Recommender, TickerThreshold,
 };
 
 #[derive(Parser, Debug)]
 #[command(
     name = "stock_recommender",
-    about = "Predict when stocks may hit your buy threshold (Google ADK / Gemini)"
+    about = "Predict when stocks may hit your buy threshold (Google ADK / Gemini)",
+    args_conflicts_with_subcommands = true
 )]
 struct Cli {
-    /// Comma-separated tickers (default: demo universe AAPL,MSFT,GOOG,NVDA,AMZN)
+    #[command(subcommand)]
+    command: Option<Command>,
+
+    /// Comma-separated tickers. Default universe depends on --source
+    /// (demo/yahoo: AAPL,MSFT,GOOG,NVDA,AMZN; fyers: SBIN,RELIANCE,TCS,INFY,HDFCBANK).
+    /// Fyers accepts short names (SBIN) or full symbols (NSE:SBIN-EQ).
     #[arg(long)]
     tickers: Option<String>,
 
-    /// Buy thresholds as TICKER:PRICE pairs, e.g. AAPL:180,MSFT:400
+    /// Buy thresholds as TICKER:PRICE pairs, e.g. AAPL:180,MSFT:400 or SBIN:700,NSE:TCS-EQ:3500
     #[arg(long, value_delimiter = ',')]
     buy_below: Vec<String>,
 
@@ -34,7 +41,11 @@ struct Cli {
     #[arg(long, default_value_t = 0.55)]
     min_confidence: f64,
 
-    /// Use live Yahoo Finance history instead of demo series
+    /// Price history source
+    #[arg(long, value_enum, default_value_t = SourceArg::Demo)]
+    source: SourceArg,
+
+    /// Shortcut for --source yahoo (kept for backwards compatibility)
     #[arg(long)]
     live: bool,
 
@@ -45,6 +56,28 @@ struct Cli {
     /// Pretty-print JSON only
     #[arg(long)]
     json: bool,
+}
+
+#[derive(Subcommand, Debug)]
+enum Command {
+    /// Log in to Fyers and cache the access token in .fyers_token
+    Login {
+        /// Skip the local callback server: paste the auth_code or the full redirect URL
+        #[arg(long)]
+        auth_code: Option<String>,
+    },
+    /// Print the Fyers login URL without starting anything
+    LoginUrl,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum SourceArg {
+    /// Synthetic offline series
+    Demo,
+    /// Yahoo Finance public chart API
+    Yahoo,
+    /// Fyers API v3 (NSE/BSE; run `login` first)
+    Fyers,
 }
 
 #[derive(Clone, Debug, ValueEnum)]
@@ -63,6 +96,30 @@ async fn main() -> Result<()> {
         .init();
 
     let cli = Cli::parse();
+
+    match &cli.command {
+        Some(Command::Login { auth_code }) => {
+            match auth_code {
+                // login_with_auth_code already caches the token.
+                Some(code) => {
+                    fyers::login_with_auth_code(code).await?;
+                }
+                None => {
+                    let config = FyersConfig::from_env()?;
+                    let token = fyers::run_login_callback(&config).await?;
+                    fyers::save_cached_token(&token)?;
+                }
+            }
+            println!("Fyers login OK — access token saved to .fyers_token");
+            return Ok(());
+        }
+        Some(Command::LoginUrl) => {
+            println!("{}", FyersConfig::from_env()?.login_url("stock_recommender"));
+            return Ok(());
+        }
+        None => {}
+    }
+
     apply_predictor_env(&cli.predictor);
 
     let histories = load_histories(&cli).await?;
@@ -78,8 +135,8 @@ async fn main() -> Result<()> {
     );
 
     let mut pairs = Vec::new();
-    for h in &histories {
-        let forecast = predictor.predict(h, cli.horizon).await?;
+    for (h, t) in histories.iter().zip(&thresholds) {
+        let forecast = predictor.predict(h, cli.horizon, t.buy_below).await?;
         pairs.push((h.clone(), forecast));
     }
 
@@ -108,51 +165,82 @@ fn apply_predictor_env(arg: &PredictorArg) {
     }
 }
 
-async fn load_histories(cli: &Cli) -> Result<Vec<PriceHistory>> {
-    if let Some(list) = &cli.tickers {
-        let tickers: Vec<&str> = list.split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
-        let mut out = Vec::new();
-        for t in tickers {
-            if cli.live {
-                out.push(
-                    fetch_yahoo_history(t, "6mo")
-                        .await
-                        .with_context(|| format!("fetch {t}"))?,
-                );
-            } else {
-                // Demo series keyed by ticker hash-ish defaults.
-                let start = match t.to_ascii_uppercase().as_str() {
-                    "AAPL" => 195.0,
-                    "MSFT" => 420.0,
-                    "GOOG" | "GOOGL" => 175.0,
-                    "NVDA" => 130.0,
-                    "AMZN" => 190.0,
-                    _ => 100.0,
-                };
-                let drift = match t.to_ascii_uppercase().as_str() {
-                    "NVDA" | "MSFT" => 0.001,
-                    _ => -0.0008,
-                };
-                out.push(stock_recommender::market::demo_history(t, 120, start, drift));
-            }
-        }
-        Ok(out)
-    } else if cli.live {
-        let mut out = Vec::new();
-        for t in ["AAPL", "MSFT", "GOOG", "NVDA", "AMZN"] {
-            out.push(fetch_yahoo_history(t, "6mo").await.with_context(|| format!("fetch {t}"))?);
-        }
-        Ok(out)
+fn source(cli: &Cli) -> SourceArg {
+    if cli.live && cli.source == SourceArg::Demo {
+        SourceArg::Yahoo
     } else {
-        Ok(demo_universe())
+        cli.source
+    }
+}
+
+fn parse_ticker_list(list: &str) -> Vec<String> {
+    list.split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+async fn load_histories(cli: &Cli) -> Result<Vec<PriceHistory>> {
+    let tickers = cli.tickers.as_deref().map(parse_ticker_list);
+    match source(cli) {
+        SourceArg::Fyers => {
+            let client = FyersClient::connect(false).await?;
+            let symbols = tickers.unwrap_or_else(|| {
+                fyers::default_universe().into_iter().map(String::from).collect()
+            });
+            let mut out = Vec::new();
+            for s in &symbols {
+                out.push(
+                    client
+                        .fetch_recent_history(s)
+                        .await
+                        .with_context(|| format!("fetch {s} from Fyers"))?,
+                );
+            }
+            Ok(out)
+        }
+        SourceArg::Yahoo => {
+            let symbols = tickers.unwrap_or_else(|| {
+                ["AAPL", "MSFT", "GOOG", "NVDA", "AMZN"].map(String::from).to_vec()
+            });
+            let mut out = Vec::new();
+            for t in &symbols {
+                out.push(fetch_yahoo_history(t, "6mo").await.with_context(|| format!("fetch {t}"))?);
+            }
+            Ok(out)
+        }
+        SourceArg::Demo => match tickers {
+            None => Ok(demo_universe()),
+            Some(list) => Ok(list
+                .iter()
+                .map(|t| {
+                    let u = t.to_ascii_uppercase();
+                    let start = match u.as_str() {
+                        "AAPL" => 195.0,
+                        "MSFT" => 420.0,
+                        "GOOG" | "GOOGL" => 175.0,
+                        "NVDA" => 130.0,
+                        "AMZN" => 190.0,
+                        _ => 100.0,
+                    };
+                    let drift = match u.as_str() {
+                        "NVDA" | "MSFT" => 0.001,
+                        _ => -0.0008,
+                    };
+                    stock_recommender::market::demo_history(t, 120, start, drift)
+                })
+                .collect()),
+        },
     }
 }
 
 fn resolve_thresholds(cli: &Cli, histories: &[PriceHistory]) -> Result<Vec<TickerThreshold>> {
     let mut map: HashMap<String, f64> = HashMap::new();
     for item in &cli.buy_below {
+        // rsplit so full Fyers symbols work: "NSE:SBIN-EQ:700" → ("NSE:SBIN-EQ", "700")
         let (ticker, price) = item
-            .split_once(':')
+            .rsplit_once(':')
             .with_context(|| format!("expected TICKER:PRICE, got {item}"))?;
         map.insert(
             ticker.trim().to_ascii_uppercase(),
@@ -163,9 +251,11 @@ fn resolve_thresholds(cli: &Cli, histories: &[PriceHistory]) -> Result<Vec<Ticke
     // Default: buy 8% below latest close when not specified.
     let mut out = Vec::new();
     for h in histories {
+        // Match "SBIN" to "NSE:SBIN-EQ" as well as exact names.
         let buy_below = map
-            .get(&h.ticker)
-            .copied()
+            .iter()
+            .find(|(k, _)| tickers_match(k, &h.ticker))
+            .map(|(_, v)| *v)
             .or_else(|| h.latest_close().map(|c| (c * 0.92 * 100.0).round() / 100.0))
             .unwrap_or(0.0);
         out.push(TickerThreshold {
@@ -182,8 +272,9 @@ fn print_human(rec: &Recommendation) {
             println!("BUY CANDIDATES ({})\n", ranked.len());
             for (i, c) in ranked.iter().enumerate() {
                 let w = &c.window;
+                let cur = currency(&w.ticker);
                 println!(
-                    "{}. {} — buy on or around {} (expected ~${:.2}, threshold ≤ ${:.2})",
+                    "{}. {} — buy on or around {} (expected ~{cur}{:.2}, threshold ≤ {cur}{:.2})",
                     i + 1,
                     w.ticker,
                     w.earliest_date,
@@ -219,6 +310,15 @@ fn print_human(rec: &Recommendation) {
                 println!("  - {s}");
             }
         }
+    }
+}
+
+fn currency(ticker: &str) -> &'static str {
+    let t = ticker.to_ascii_uppercase();
+    if t.starts_with("NSE:") || t.starts_with("BSE:") || t.ends_with(".NS") || t.ends_with(".BO") {
+        "₹"
+    } else {
+        "$"
     }
 }
 

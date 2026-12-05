@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import uuid
 from typing import Any
 
 from fastapi import FastAPI
@@ -27,12 +28,12 @@ except ImportError:  # running as `uvicorn server:app` inside adk_agent/
 
 APP_NAME = "stock_recommender"
 USER_ID = "rust_client"
-SESSION_ID = "predict"
 
 
 class PredictRequest(BaseModel):
     ticker: str
     horizon_days: int = Field(ge=1, le=365)
+    buy_below: float | None = None
     recent_closes: list[dict[str, Any]]
 
 
@@ -45,9 +46,6 @@ _runner = Runner(agent=root_agent, app_name=APP_NAME, session_service=_session_s
 async def _startup() -> None:
     if not os.getenv("GOOGLE_API_KEY") and not os.getenv("GOOGLE_GENAI_USE_VERTEXAI"):
         print("WARNING: set GOOGLE_API_KEY for the ADK agent to call Gemini")
-    await _session_service.create_session(
-        app_name=APP_NAME, user_id=USER_ID, session_id=SESSION_ID
-    )
 
 
 @app.get("/health")
@@ -63,16 +61,25 @@ async def predict(req: PredictRequest) -> dict[str, Any]:
     prompt = (
         f"Forecast the next {req.horizon_days} trading days for {req.ticker}.\n"
         f"recent_closes=[{closes}]\n"
-        f"Return JSON with ticker, horizon_days={req.horizon_days}, "
+        + (f"buy_below={req.buy_below:.2f}\n" if req.buy_below is not None else "")
+        + f"Return JSON with ticker, horizon_days={req.horizon_days}, "
         "hit_probability, rationale, points[]."
+    )
+
+    # Fresh session per request: a shared session made every forecast see all
+    # previous tickers' conversation (cross-contamination + growing token cost).
+    session_id = f"predict-{uuid.uuid4().hex}"
+    await _session_service.create_session(
+        app_name=APP_NAME, user_id=USER_ID, session_id=session_id
     )
 
     message = types.Content(role="user", parts=[types.Part(text=prompt)])
     final_text = ""
     async for event in _runner.run_async(
-        user_id=USER_ID, session_id=SESSION_ID, new_message=message
+        user_id=USER_ID, session_id=session_id, new_message=message
     ):
-        if event.content and event.content.parts:
+        # Only keep the agent's final answer, not intermediate tool-call chatter.
+        if event.is_final_response() and event.content and event.content.parts:
             for part in event.content.parts:
                 if getattr(part, "text", None):
                     final_text += part.text

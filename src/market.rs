@@ -121,7 +121,8 @@ pub async fn fetch_yahoo_history(ticker: &str, range: &str) -> Result<PriceHisto
         ticker, range
     );
     let client = reqwest::Client::builder()
-        .user_agent("stock_recommender/0.1")
+        // Yahoo rejects non-browser user agents with HTTP 429 "Too Many Requests".
+        .user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36")
         .build()?;
     let chart: YahooChart = client.get(&url).send().await?.error_for_status()?.json().await?;
     let result = chart

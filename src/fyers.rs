@@ -1,13 +1,15 @@
 //! Fyers API v3 client — auth + historical candles.
 //!
 //! Auth flow mirrors `/Users/kurian/code/trading`:
+//! 0. `cargo run -- login` (or `login --auth-code <url>`) runs steps 1–2 and caches the token
 //! 1. Open `generate-authcode` URL (redirect → local `/token`)
 //! 2. Exchange `auth_code` via `POST /api/v3/validate-authcode`
 //! 3. Call data APIs with `Authorization: {app_id}:{access_token}`
 //!
 //! Env (same names as the trading project):
 //! - `FYR_APP_ID` — app id / client_id (e.g. `XXXXXX-100`)
-//! - `FYR_APP_N_SCRT` — SHA-256 hex of `{app_id}:{app_secret}`
+//! - `FYR_APP_N_SCRT` — SHA-256 hex of `{app_id}:{app_secret}` (a raw secret is also
+//!   accepted and hashed automatically), or set `FYR_APP_SECRET` to the raw secret
 //! - `FYERS_REDIRECT_URI` — must match the app (default `http://kurianck.fyers/token`)
 //! - `FYERS_ACCESS_TOKEN` — optional pre-set token (skips login)
 //!
@@ -30,7 +32,7 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::{oneshot, Mutex};
-use tracing::{info, warn};
+use tracing::info;
 
 use crate::market::{PriceBar, PriceHistory};
 
@@ -45,20 +47,43 @@ pub struct FyersConfig {
     /// Precomputed SHA-256(`app_id:secret`) hex — env `FYR_APP_N_SCRT`.
     pub app_id_hash: String,
     pub redirect_uri: String,
+    /// Non-secret note on how `app_id_hash` was derived (for error messages).
+    pub hash_source: String,
 }
 
 impl FyersConfig {
     pub fn from_env() -> Result<Self> {
-        let app_id = std::env::var("FYR_APP_ID")
-            .context("FYR_APP_ID missing (same as trading project)")?;
-        let app_id_hash = std::env::var("FYR_APP_N_SCRT")
-            .context("FYR_APP_N_SCRT missing (SHA-256 of app_id:secret)")?;
-        let redirect_uri =
-            std::env::var("FYERS_REDIRECT_URI").unwrap_or_else(|_| DEFAULT_REDIRECT.into());
+        let app_id = clean_env(&std::env::var("FYR_APP_ID").context("FYR_APP_ID missing")?);
+        let (app_id_hash, hash_source) = if let Ok(secret) = std::env::var("FYR_APP_SECRET") {
+            (
+                sha256_hex(format!("{app_id}:{}", clean_env(&secret)).as_bytes()),
+                "computed from FYR_APP_SECRET".to_string(),
+            )
+        } else {
+            let v = clean_env(
+                &std::env::var("FYR_APP_N_SCRT")
+                    .context("set FYR_APP_SECRET (raw secret) or FYR_APP_N_SCRT (SHA-256 of app_id:secret)")?,
+            );
+            if v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit()) {
+                (v.to_ascii_lowercase(), "FYR_APP_N_SCRT used as a precomputed hash".to_string())
+            } else {
+                (
+                    sha256_hex(format!("{app_id}:{v}").as_bytes()),
+                    format!(
+                        "FYR_APP_N_SCRT is not a 64-char hex hash ({} chars), so it was treated as the raw secret and hashed",
+                        v.len()
+                    ),
+                )
+            }
+        };
+        let redirect_uri = std::env::var("FYERS_REDIRECT_URI")
+            .map(|v| clean_env(&v))
+            .unwrap_or_else(|_| DEFAULT_REDIRECT.into());
         Ok(Self {
             app_id,
             app_id_hash,
             redirect_uri,
+            hash_source,
         })
     }
 
@@ -146,9 +171,14 @@ impl FyersClient {
             .context("Fyers history request failed")?;
 
         let status = resp.status();
-        let body: Value = resp.json().await.context("Fyers history JSON decode")?;
+        let text = resp.text().await.context("Fyers history body")?;
+        let body: Value = serde_json::from_str(&text).with_context(|| {
+            format!("Fyers history for {symbol}: HTTP {status}, non-JSON body: {}",
+                text.chars().take(200).collect::<String>())
+        })?;
 
         if !status.is_success() || body.get("s").and_then(|s| s.as_str()) != Some("ok") {
+            check_auth_error(status, &body)?;
             bail!(
                 "Fyers history error for {symbol}: HTTP {status} body={}",
                 body
@@ -219,10 +249,26 @@ impl FyersClient {
         let status = resp.status();
         let body: Value = resp.json().await?;
         if !status.is_success() {
+            check_auth_error(status, &body)?;
             bail!("Fyers quotes error HTTP {status}: {body}");
         }
         Ok(body)
     }
+}
+
+/// Fyers tokens expire daily; turn auth failures into an actionable message
+/// instead of a raw JSON dump.
+fn check_auth_error(status: reqwest::StatusCode, body: &Value) -> Result<()> {
+    let code = body.get("code").and_then(|c| c.as_i64()).unwrap_or(0);
+    if status == reqwest::StatusCode::UNAUTHORIZED || matches!(code, -8 | -15 | -16 | -17) {
+        bail!(
+            "Fyers access token is invalid or expired (HTTP {status}, code {code}: {}).\n\
+             Fyers tokens are valid for one trading day — run `cargo run -- login` again \
+             (or unset FYERS_ACCESS_TOKEN if it is stale).",
+            body.get("message").and_then(|m| m.as_str()).unwrap_or("no message")
+        );
+    }
+    Ok(())
 }
 
 /// Default NSE equity universe for the recommender.
@@ -255,9 +301,13 @@ struct LoginState {
     tx: Arc<Mutex<Option<oneshot::Sender<String>>>>,
 }
 
-/// Local callback server (same pattern as trading project's `/token` on :3000).
+/// Local callback server on :3000, plus a stdin fallback: if the browser can't
+/// reach the redirect URI (e.g. no nginx / hosts entry for `kurianck.fyers`),
+/// paste the URL from the address bar into the terminal instead.
 pub async fn run_login_callback(config: &FyersConfig) -> Result<String> {
-    let (tx, rx) = oneshot::channel::<String>();
+    use tokio::io::AsyncBufReadExt;
+
+    let (tx, mut rx) = oneshot::channel::<String>();
     let state = LoginState {
         config: config.clone(),
         tx: Arc::new(Mutex::new(Some(tx))),
@@ -270,46 +320,76 @@ pub async fn run_login_callback(config: &FyersConfig) -> Result<String> {
     let addr = SocketAddr::from(([0, 0, 0, 0], 3000));
     let listener = tokio::net::TcpListener::bind(addr)
         .await
-        .context("bind :3000 for Fyers redirect (same as trading project)")?;
+        .context("bind :3000 for Fyers redirect (is another process using port 3000?)")?;
 
     let login_url = config.login_url("stock_recommender");
     println!("\n=== Fyers login ===");
-    println!("1. Ensure redirect URI on the app is: {}", config.redirect_uri);
+    println!("1. The redirect URI on your Fyers app must be exactly: {}", config.redirect_uri);
     println!("2. Open this URL, log in, and allow the app:\n{login_url}\n");
-    println!("Waiting for callback on http://0.0.0.0:3000/token ...");
-    if config.redirect_uri.contains("kurianck.fyers") {
-        println!("(Uses your fyers.conf nginx proxy → localhost:3000)");
+    println!("Waiting for the redirect on http://127.0.0.1:3000/token ...");
+    if !config.redirect_uri.contains("127.0.0.1:3000") && !config.redirect_uri.contains("localhost:3000") {
+        println!(
+            "   ({} must forward to localhost:3000 — e.g. an nginx proxy + /etc/hosts entry.)",
+            config.redirect_uri
+        );
     }
+    println!(
+        "\nIf the browser shows \"can't reach this site\" after login, copy the FULL URL from the\n\
+         address bar (it contains auth_code=...), paste it here and press Enter:"
+    );
 
-    let server = axum::serve(listener, app.into_make_service());
-    tokio::select! {
-        token = rx => {
-            let token = token.context("login channel closed")?;
-            // Give the HTTP response a moment to flush, then exit.
-            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-            Ok(token)
+    let server = tokio::spawn(async move { axum::serve(listener, app.into_make_service()).await });
+    let mut stdin = tokio::io::BufReader::new(tokio::io::stdin()).lines();
+    let mut stdin_open = true;
+
+    let result = loop {
+        tokio::select! {
+            token = &mut rx => {
+                let token = token.context("login channel closed");
+                // Give the HTTP response a moment to flush.
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                break token;
+            }
+            line = stdin.next_line(), if stdin_open => {
+                match line {
+                    Ok(Some(l)) if !l.trim().is_empty() => {
+                        let code = extract_auth_code(&l);
+                        match exchange_auth_code(config, &code).await {
+                            Ok(token) => break Ok(token),
+                            Err(e) => {
+                                println!("That didn't work: {e:#}");
+                                println!("Auth codes expire within minutes — log in again and paste the new URL:");
+                            }
+                        }
+                    }
+                    Ok(Some(_)) => {}
+                    _ => stdin_open = false,
+                }
+            }
         }
-        res = server => {
-            res.context("login server error")?;
-            bail!("login server exited before receiving a token");
-        }
-    }
+    };
+    server.abort();
+    result
 }
 
 async fn token_callback(
     State(state): State<LoginState>,
     Query(params): Query<HashMap<String, String>>,
-) -> Result<impl IntoResponse, StatusCode> {
-    let code = params
-        .get("auth_code")
-        .cloned()
-        .ok_or(StatusCode::BAD_REQUEST)?;
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let Some(code) = params.get("auth_code").cloned() else {
+        // Fyers redirects with s=error&message=... when login is denied or misconfigured.
+        let msg = format!("Fyers redirect had no auth_code. Query: {params:?}");
+        println!("{msg}");
+        return Err((StatusCode::BAD_REQUEST, msg));
+    };
+    println!("Received auth_code from browser, exchanging for an access token...");
 
     let token = exchange_auth_code(&state.config, &code)
         .await
         .map_err(|e| {
-            warn!("validate-authcode failed: {e:#}");
-            StatusCode::BAD_GATEWAY
+            let msg = format!("validate-authcode failed: {e:#}");
+            println!("{msg}\n(Check FYR_APP_N_SCRT = SHA-256 hex of \"FYR_APP_ID:secret\".)");
+            (StatusCode::BAD_GATEWAY, msg)
         })?;
 
     if let Some(tx) = state.tx.lock().await.take() {
@@ -341,6 +421,19 @@ pub async fn exchange_auth_code(config: &FyersConfig, auth_code: &str) -> Result
     let status = resp.status();
     let json: Value = resp.json().await.context("validate-authcode JSON")?;
     if !status.is_success() {
+        if json.get("code").and_then(|c| c.as_i64()) == Some(-5) {
+            bail!(
+                "validate-authcode HTTP {status}: {json}\n\
+                 Fyers rejected appIdHash. Diagnostics (no secrets):\n\
+                 - FYR_APP_ID = {:?} (should be the full App ID incl. suffix, e.g. XXXXXXXXXX-100){}\n\
+                 - hash: {}\n\
+                 Fix: set FYR_APP_SECRET to the Secret ID from the Fyers API dashboard \
+                 (it is hashed with FYR_APP_ID for you).",
+                config.app_id,
+                if config.app_id.contains('-') { "" } else { " ⚠ no '-100' style suffix" },
+                config.hash_source,
+            );
+        }
         bail!("validate-authcode HTTP {status}: {json}");
     }
 
@@ -396,7 +489,7 @@ fn load_cached_token() -> Result<Option<String>> {
     }
 }
 
-fn save_cached_token(token: &str) -> Result<()> {
+pub fn save_cached_token(token: &str) -> Result<()> {
     let path = token_cache_path();
     let cache = TokenCache {
         access_token: token.to_string(),
@@ -412,6 +505,67 @@ fn save_cached_token(token: &str) -> Result<()> {
     info!("saved Fyers token to {}", path.display());
     let _ = Path::new(&path);
     Ok(())
+}
+
+/// Trim whitespace and surrounding quotes that often sneak in from shell/.env files.
+fn clean_env(v: &str) -> String {
+    v.trim().trim_matches('"').trim_matches('\'').trim().to_string()
+}
+
+/// Minimal SHA-256 (FIPS 180-4), lowercase hex output. Avoids a new dependency.
+pub fn sha256_hex(data: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    ];
+    let mut msg = data.to_vec();
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+    for chunk in msg.chunks(64) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([chunk[4 * i], chunk[4 * i + 1], chunk[4 * i + 2], chunk[4 * i + 3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ (!e & g);
+            let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        for (x, y) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+            *x = x.wrapping_add(y);
+        }
+    }
+    h.iter().map(|x| format!("{x:08x}")).collect()
 }
 
 fn urlencoding_encode(s: &str) -> String {
@@ -442,6 +596,24 @@ mod tests {
         assert_eq!(normalize_symbol("sbin"), "NSE:SBIN-EQ");
         assert_eq!(normalize_symbol("NSE:SBIN-EQ"), "NSE:SBIN-EQ");
         assert_eq!(normalize_symbol("NIFTY50-INDEX"), "NSE:NIFTY50-INDEX");
+    }
+
+    #[test]
+    fn sha256_known_vectors() {
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+    }
+
+    #[test]
+    fn clean_env_strips_quotes() {
+        assert_eq!(clean_env("  \"ABC-100\" "), "ABC-100");
+        assert_eq!(clean_env("'x'"), "x");
     }
 
     #[test]

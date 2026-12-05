@@ -10,6 +10,8 @@ Rust client:
   PREDICTOR=python_adk cargo run -- --predictor python-adk
 """
 
+import os
+
 from google.adk.agents.llm_agent import Agent
 
 
@@ -34,14 +36,14 @@ def describe_forecast_schema(ticker: str) -> dict:
         "rules": [
             "One point per trading day for the full horizon",
             "Skip weekends",
-            "hit_probability in [0,1]",
+            "hit_probability in [0,1]: chance price trades at or below buy_below within the horizon",
             "Respond with ONLY a single JSON object",
         ],
     }
 
 
 root_agent = Agent(
-    model="gemini-2.5-flash",
+    model=os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite"),
     name="stock_price_forecaster",
     description="Predicts future daily stock closes as structured JSON for a buy-date recommender.",
     instruction=(

@@ -4,3 +4,4 @@ adk_agent/.venv/
 __pycache__/
 *.pyc
 .DS_Store
+.fyers_token
