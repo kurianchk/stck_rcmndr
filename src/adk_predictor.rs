@@ -123,8 +123,9 @@ async fn predict_via_gemini_adk_agent(
 
     info!(ticker = %history.ticker, model = %model, "running Gemini ADK-style forecast agent");
 
+    // Key goes in a header, never the URL: reqwest errors print the URL.
     let url = format!(
-        "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
+        "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
     );
     let body = json!({
         "system_instruction": { "parts": [{ "text": AGENT_SYSTEM }] },
@@ -138,6 +139,7 @@ async fn predict_via_gemini_adk_agent(
     let client = reqwest::Client::new();
     let resp: Value = client
         .post(&url)
+        .header("x-goog-api-key", api_key)
         .json(&body)
         .send()
         .await

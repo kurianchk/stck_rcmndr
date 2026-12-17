@@ -8,6 +8,28 @@ use thiserror::Error;
 pub struct PriceBar {
     pub date: NaiveDate,
     pub close: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub high: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub low: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume: Option<f64>,
+}
+
+impl PriceBar {
+    /// A bar that only knows its close (demo data, close-only feeds).
+    pub fn close_only(date: NaiveDate, close: f64) -> Self {
+        Self {
+            date,
+            close,
+            open: None,
+            high: None,
+            low: None,
+            volume: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -64,10 +86,7 @@ pub fn demo_history(ticker: &str, days: i64, start_price: f64, daily_drift: f64)
         price = (price * (1.0 + daily_drift) + wave).max(1.0);
         // Skip weekends roughly.
         if day.weekday().number_from_monday() <= 5 {
-            bars.push(PriceBar {
-                date: day,
-                close: (price * 100.0).round() / 100.0,
-            });
+            bars.push(PriceBar::close_only(day, (price * 100.0).round() / 100.0));
         }
         day += Duration::days(1);
     }
@@ -143,7 +162,7 @@ pub async fn fetch_yahoo_history(ticker: &str, range: &str) -> Result<PriceHisto
             let date = chrono::DateTime::from_timestamp(ts, 0)
                 .map(|dt| dt.date_naive())
                 .ok_or_else(|| MarketError::Parse(format!("bad timestamp {ts}")))?;
-            bars.push(PriceBar { date, close: c });
+            bars.push(PriceBar::close_only(date, c));
         }
     }
     if bars.is_empty() {

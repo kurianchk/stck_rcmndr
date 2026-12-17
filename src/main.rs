@@ -3,10 +3,11 @@
 use std::collections::HashMap;
 
 use anyhow::{Context, Result};
-use clap::{Parser, ValueEnum};
+use clap::{Parser, Subcommand, ValueEnum};
 use tracing_subscriber::EnvFilter;
 
 use stock_recommender::adk_predictor::{AdkPricePredictor, Predictor};
+use stock_recommender::fyers::{self, FyersClient};
 use stock_recommender::market::{demo_universe, fetch_yahoo_history, PriceHistory};
 use stock_recommender::recommend::{
     RecommendRequest, Recommendation, Recommender, TickerThreshold,
@@ -18,6 +19,9 @@ use stock_recommender::recommend::{
     about = "Predict when stocks may hit your buy threshold (Google ADK / Gemini)"
 )]
 struct Cli {
+    #[command(subcommand)]
+    command: Option<Command>,
+
     /// Comma-separated tickers (default: demo universe AAPL,MSFT,GOOG,NVDA,AMZN)
     #[arg(long)]
     tickers: Option<String>,
@@ -34,9 +38,13 @@ struct Cli {
     #[arg(long, default_value_t = 0.55)]
     min_confidence: f64,
 
-    /// Use live Yahoo Finance history instead of demo series
+    /// Use live history instead of demo series (see --source)
     #[arg(long)]
     live: bool,
+
+    /// Live data source when --live is set
+    #[arg(long, value_enum, default_value_t = SourceArg::Fyers)]
+    source: SourceArg,
 
     /// Predictor backend
     #[arg(long, value_enum, default_value_t = PredictorArg::Auto)]
@@ -45,6 +53,22 @@ struct Cli {
     /// Pretty-print JSON only
     #[arg(long)]
     json: bool,
+}
+
+#[derive(Subcommand, Debug)]
+enum Command {
+    /// Log in to Fyers and cache the access token (needed daily).
+    Login {
+        /// Paste the redirect URL or auth_code instead of running the local callback server.
+        #[arg(long)]
+        auth_code: Option<String>,
+    },
+}
+
+#[derive(Clone, Debug, ValueEnum)]
+enum SourceArg {
+    Fyers,
+    Yahoo,
 }
 
 #[derive(Clone, Debug, ValueEnum)]
@@ -63,6 +87,14 @@ async fn main() -> Result<()> {
         .init();
 
     let cli = Cli::parse();
+    if let Some(Command::Login { auth_code }) = &cli.command {
+        match auth_code {
+            Some(code) => fyers::login_with_auth_code(code).await?,
+            None => fyers::login_interactive().await?,
+        };
+        eprintln!("Fyers token saved to {}", fyers::token_cache_path().display());
+        return Ok(());
+    }
     apply_predictor_env(&cli.predictor);
 
     let histories = load_histories(&cli).await?;
@@ -114,11 +146,7 @@ async fn load_histories(cli: &Cli) -> Result<Vec<PriceHistory>> {
         let mut out = Vec::new();
         for t in tickers {
             if cli.live {
-                out.push(
-                    fetch_yahoo_history(t, "6mo")
-                        .await
-                        .with_context(|| format!("fetch {t}"))?,
-                );
+                out.push(fetch_live(cli, t).await?);
             } else {
                 // Demo series keyed by ticker hash-ish defaults.
                 let start = match t.to_ascii_uppercase().as_str() {
@@ -138,13 +166,32 @@ async fn load_histories(cli: &Cli) -> Result<Vec<PriceHistory>> {
         }
         Ok(out)
     } else if cli.live {
+        let universe: Vec<&str> = match cli.source {
+            SourceArg::Fyers => fyers::default_universe(),
+            SourceArg::Yahoo => vec!["AAPL", "MSFT", "GOOG", "NVDA", "AMZN"],
+        };
         let mut out = Vec::new();
-        for t in ["AAPL", "MSFT", "GOOG", "NVDA", "AMZN"] {
-            out.push(fetch_yahoo_history(t, "6mo").await.with_context(|| format!("fetch {t}"))?);
+        for t in universe {
+            out.push(fetch_live(cli, t).await?);
         }
         Ok(out)
     } else {
         Ok(demo_universe())
+    }
+}
+
+async fn fetch_live(cli: &Cli, ticker: &str) -> Result<PriceHistory> {
+    match cli.source {
+        SourceArg::Fyers => {
+            let client = FyersClient::connect(false).await?;
+            client
+                .fetch_recent_history(ticker)
+                .await
+                .with_context(|| format!("fetch {ticker} from Fyers"))
+        }
+        SourceArg::Yahoo => fetch_yahoo_history(ticker, "6mo")
+            .await
+            .with_context(|| format!("fetch {ticker} from Yahoo")),
     }
 }
 
@@ -183,7 +230,7 @@ fn print_human(rec: &Recommendation) {
             for (i, c) in ranked.iter().enumerate() {
                 let w = &c.window;
                 println!(
-                    "{}. {} — buy on or around {} (expected ~${:.2}, threshold ≤ ${:.2})",
+                    "{}. {} — buy on or around {} (expected ~{:.2}, threshold ≤ {:.2})",
                     i + 1,
                     w.ticker,
                     w.earliest_date,

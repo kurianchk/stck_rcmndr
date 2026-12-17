@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import uuid
 from typing import Any
 
 from fastapi import FastAPI
@@ -27,7 +28,6 @@ except ImportError:  # running as `uvicorn server:app` inside adk_agent/
 
 APP_NAME = "stock_recommender"
 USER_ID = "rust_client"
-SESSION_ID = "predict"
 
 
 class PredictRequest(BaseModel):
@@ -45,9 +45,6 @@ _runner = Runner(agent=root_agent, app_name=APP_NAME, session_service=_session_s
 async def _startup() -> None:
     if not os.getenv("GOOGLE_API_KEY") and not os.getenv("GOOGLE_GENAI_USE_VERTEXAI"):
         print("WARNING: set GOOGLE_API_KEY for the ADK agent to call Gemini")
-    await _session_service.create_session(
-        app_name=APP_NAME, user_id=USER_ID, session_id=SESSION_ID
-    )
 
 
 @app.get("/health")
@@ -67,15 +64,24 @@ async def predict(req: PredictRequest) -> dict[str, Any]:
         "hit_probability, rationale, points[]."
     )
 
+    # Fresh session per request so one ticker's conversation never leaks into another's.
+    session_id = f"predict-{uuid.uuid4().hex}"
+    await _session_service.create_session(
+        app_name=APP_NAME, user_id=USER_ID, session_id=session_id
+    )
     message = types.Content(role="user", parts=[types.Part(text=prompt)])
     final_text = ""
     async for event in _runner.run_async(
-        user_id=USER_ID, session_id=SESSION_ID, new_message=message
+        user_id=USER_ID, session_id=session_id, new_message=message
     ):
         if event.content and event.content.parts:
             for part in event.content.parts:
                 if getattr(part, "text", None):
                     final_text += part.text
+
+    await _session_service.delete_session(
+        app_name=APP_NAME, user_id=USER_ID, session_id=session_id
+    )
 
     payload = _extract_json(final_text)
     if payload is None:

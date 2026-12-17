@@ -1,4 +1,77 @@
-# Stock Recommender (Rust + Google ADK)
+# Stock Recommender
+
+A set of **read-only MCP servers** that fetch market and portfolio data (Fyers for India first), aggregate it into insights, and hand them to **any LLM** (Claude, GPT, Gemini, local models) that speaks MCP. The LLM does the judging: which stocks look underpriced, which holdings look stretched.
+
+## Fyers MCP server
+
+`fyers_mcp` is a stdio MCP server with these tools (all read-only, no order placement):
+
+| Tool | What it returns |
+|------|-----------------|
+| `fyers_auth_status` | Whether a token is configured and how old it is |
+| `get_profile` | Account profile |
+| `get_funds` | Funds and margin limits |
+| `get_holdings` | Holdings with avg cost, LTP, market value, P&L %, weight % |
+| `get_positions` | Net positions and day P&L |
+| `get_quotes` | Live quotes for up to 50 symbols |
+| `get_market_depth` | Top-5 order book, OHLC, circuit limits |
+| `get_history` | OHLCV candles (any Fyers resolution) + range summary |
+| `get_market_status` | Which exchange segments are open |
+
+Every result is wrapped as `{source, market, currency, as_of, data}`.
+
+### Setup
+
+```bash
+cp .env.example .env          # set FYR_APP_ID, FYR_APP_N_SCRT, FYERS_REDIRECT_URI
+cargo build --release
+./target/release/stock_recommender login     # once per trading day
+```
+
+The token is cached at `~/.config/stock_recommender/fyers_token.json` (override with `FYERS_TOKEN_FILE`), so the MCP server finds it from any working directory. Fyers tokens expire daily; tools return a clear "run login" error when that happens.
+
+### Register with an MCP client
+
+Claude Code:
+
+```bash
+claude mcp add fyers -- /absolute/path/to/target/release/fyers_mcp
+```
+
+Claude Desktop / Cursor (`mcpServers` JSON):
+
+```json
+{
+  "mcpServers": {
+    "fyers": {
+      "command": "/absolute/path/to/target/release/fyers_mcp",
+      "env": { "FYR_APP_ID": "XXXXXX-100", "FYR_APP_N_SCRT": "..." }
+    }
+  }
+}
+```
+
+## Second-opinion MCP server (news + Reddit)
+
+`opinion_mcp` gathers outside views so the LLM can cross-check what the price data says. All tools are read-only and use free sources.
+
+| Tool | Source | What it returns |
+|------|--------|-----------------|
+| `search_news` | Google News RSS | Recent headlines, publisher, time, URL, headlines per day |
+| `news_tone` | GDELT | Daily average tone of news coverage (about -10 to +10) |
+| `search_reddit` | Reddit | Posts from investing subreddits with score, upvote ratio, comment count |
+| `get_reddit_comments` | Reddit | Top comments on one post |
+| `second_opinion` | all three | News, tone and Reddit for one company in a single call |
+
+Default subreddits are r/IndianStockMarket, r/IndiaInvestments, r/DalalStreetTalks and r/StockMarketIndia (`market: "US"` switches to US communities). Reddit works without credentials but rate-limits anonymous calls; for reliable access create a Reddit app and set `REDDIT_CLIENT_ID` and `REDDIT_CLIENT_SECRET`.
+
+```bash
+claude mcp add opinion -- /absolute/path/to/target/release/opinion_mcp
+```
+
+## Legacy: buy-date forecaster CLI
+
+The original CLI below is still here but is being replaced by the MCP servers. `--live` now uses Fyers by default (`--source yahoo` for the old behaviour).
 
 Predicts **when** a stock may fall to your buy threshold. If nothing in the universe qualifies, returns `NO_OPPORTUNITY` instead of forcing a pick.
 
@@ -75,7 +148,7 @@ PREDICTOR=python_adk cargo run -- --predictor python-adk
 | `--buy-below AAPL:180,...` | Buy when predicted price ≤ value (default: 8% below last close) |
 | `--horizon 60` | Trading days to search |
 | `--min-confidence 0.55` | Reject weak forecasts |
-| `--live` | Fetch Yahoo Finance history |
+| `--live` | Fetch live history (`--source fyers` default, or `yahoo`) |
 | `--predictor adk\|python-adk\|heuristic` | Forecast backend |
 | `--json` | Machine-readable output |
 

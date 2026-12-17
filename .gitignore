@@ -1,6 +1,12 @@
 /target
 .env
+*.env
+!.env.example
+.fyers_token
+fyers_token.json
 adk_agent/.venv/
+adk_agent/st/
+.venv/
 __pycache__/
 *.pyc
 .DS_Store
