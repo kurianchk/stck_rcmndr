@@ -134,7 +134,7 @@ impl Recommender {
 }
 
 /// Match `SBIN` to `NSE:SBIN-EQ`, and exact / case-insensitive equality.
-fn tickers_match(a: &str, b: &str) -> bool {
+pub fn tickers_match(a: &str, b: &str) -> bool {
     if a.eq_ignore_ascii_case(b) {
         return true;
     }
@@ -187,7 +187,7 @@ mod tests {
     #[test]
     fn empty_universe_is_no_opportunity() {
         let h = demo_history("UP", 60, 100.0, 0.02);
-        let f = heuristic_forecast(&h, 20);
+        let f = heuristic_forecast(&h, 20, 50.0);
         let req = RecommendRequest {
             horizon_days: 20,
             min_confidence: 0.9,

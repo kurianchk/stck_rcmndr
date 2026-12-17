@@ -56,8 +56,44 @@ impl PriceForecast {
     }
 }
 
+/// Standard normal CDF (Abramowitz–Stegun 7.1.26 erf approximation, |err| < 1.5e-7).
+fn norm_cdf(x: f64) -> f64 {
+    let z = x.abs() / std::f64::consts::SQRT_2;
+    let t = 1.0 / (1.0 + 0.3275911 * z);
+    let poly = t
+        * (0.254829592
+            + t * (-0.284496736 + t * (1.421413741 + t * (-1.453152027 + t * 1.061405429))));
+    let erf = 1.0 - poly * (-z * z).exp();
+    if x >= 0.0 {
+        0.5 * (1.0 + erf)
+    } else {
+        0.5 * (1.0 - erf)
+    }
+}
+
+/// Probability that a GBM starting at `spot` touches `barrier` (below spot) within
+/// `days` steps, given per-step simple-return mean `mean` and volatility `std`.
+pub fn barrier_hit_probability(spot: f64, barrier: f64, mean: f64, std: f64, days: f64) -> f64 {
+    if spot <= barrier {
+        return 1.0;
+    }
+    if barrier <= 0.0 || days <= 0.0 || std <= 0.0 {
+        return 0.0;
+    }
+    let mu = mean - 0.5 * std * std; // log-price drift
+    let b = (barrier / spot).ln(); // < 0
+    let sd = std * days.sqrt();
+    let p = norm_cdf((b - mu * days) / sd)
+        + (2.0 * mu * b / (std * std)).exp() * norm_cdf((b + mu * days) / sd);
+    p.clamp(0.0, 1.0)
+}
+
 /// Simple local fallback: drift + volatility from recent returns (no LLM).
-pub fn heuristic_forecast(history: &PriceHistory, horizon_days: u32) -> PriceForecast {
+///
+/// `hit_probability` is the first-passage probability of reaching `buy_below`
+/// within the horizon (previously a hard-coded 0.5, which sat below the default
+/// 0.55 `min_confidence` and caused every run to return NO_OPPORTUNITY).
+pub fn heuristic_forecast(history: &PriceHistory, horizon_days: u32, buy_below: f64) -> PriceForecast {
     let closes = history.closes();
     let last = *closes.last().unwrap_or(&100.0);
     let returns: Vec<f64> = closes.windows(2).map(|w| (w[1] - w[0]) / w[0]).collect();
@@ -96,7 +132,7 @@ pub fn heuristic_forecast(history: &PriceHistory, horizon_days: u32) -> PriceFor
         ticker: history.ticker.clone(),
         horizon_days,
         points,
-        hit_probability: 0.5,
+        hit_probability: barrier_hit_probability(last, buy_below, mean, std, horizon_days as f64),
         rationale: format!(
             "Heuristic drift={mean:.5}/day vol≈{std:.4} from {} bars",
             closes.len()
@@ -113,9 +149,34 @@ mod tests {
     #[test]
     fn declining_series_finds_buy() {
         let h = demo_history("X", 60, 100.0, -0.01);
-        let f = heuristic_forecast(&h, 40);
         let last = h.latest_close().unwrap();
+        let f = heuristic_forecast(&h, 40, last * 0.95);
         let window = f.first_buy_date(last * 0.95);
         assert!(window.is_some());
+        assert!(f.hit_probability > 0.5);
+    }
+
+    #[test]
+    fn barrier_probability_sane() {
+        assert_eq!(barrier_hit_probability(100.0, 100.0, 0.0, 0.01, 10.0), 1.0);
+        let near = barrier_hit_probability(100.0, 98.0, 0.0, 0.01, 60.0);
+        let far = barrier_hit_probability(100.0, 70.0, 0.0, 0.01, 60.0);
+        assert!(near > 0.7 && far < 0.01, "near={near} far={far}");
+        assert!((norm_cdf(0.0) - 0.5).abs() < 1e-7);
+        assert!((norm_cdf(1.96) - 0.975).abs() < 1e-3);
+    }
+
+    #[test]
+    fn default_demo_universe_is_not_always_empty() {
+        // Regression: defaults (8% below close, 60d, 0.55 confidence) used to reject everything.
+        let mut accepted = 0;
+        for h in crate::market::demo_universe() {
+            let thr = h.latest_close().unwrap() * 0.92;
+            let f = heuristic_forecast(&h, 60, thr);
+            if f.first_buy_date(thr).is_some() && f.hit_probability >= 0.55 {
+                accepted += 1;
+            }
+        }
+        assert!(accepted > 0);
     }
 }

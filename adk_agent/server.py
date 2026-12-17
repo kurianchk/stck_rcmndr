@@ -33,6 +33,7 @@ USER_ID = "rust_client"
 class PredictRequest(BaseModel):
     ticker: str
     horizon_days: int = Field(ge=1, le=365)
+    buy_below: float | None = None
     recent_closes: list[dict[str, Any]]
 
 
@@ -60,7 +61,8 @@ async def predict(req: PredictRequest) -> dict[str, Any]:
     prompt = (
         f"Forecast the next {req.horizon_days} trading days for {req.ticker}.\n"
         f"recent_closes=[{closes}]\n"
-        f"Return JSON with ticker, horizon_days={req.horizon_days}, "
+        + (f"buy_below={req.buy_below:.2f}\n" if req.buy_below is not None else "")
+        + f"Return JSON with ticker, horizon_days={req.horizon_days}, "
         "hit_probability, rationale, points[]."
     )
 
@@ -74,7 +76,8 @@ async def predict(req: PredictRequest) -> dict[str, Any]:
     async for event in _runner.run_async(
         user_id=USER_ID, session_id=session_id, new_message=message
     ):
-        if event.content and event.content.parts:
+        # Only keep the agent's final answer, not intermediate tool-call chatter.
+        if event.is_final_response() and event.content and event.content.parts:
             for part in event.content.parts:
                 if getattr(part, "text", None):
                     final_text += part.text
