@@ -3,7 +3,8 @@
 *.env
 !.env.example
 .fyers_token
-fyers_token.json
+fyers_token.json*
+*.bak
 adk_agent/.venv/
 adk_agent/st/
 .venv/
